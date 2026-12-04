@@ -6,7 +6,7 @@ import { getFirestore } from 'firebase/firestore'
 // Configuración pública de la app web (no es un secreto de servidor).
 // La seguridad real la dan las reglas de Auth/Firestore en la consola.
 const firebaseConfig = {
-  apiKey: 'AIzaSyDABJGAIjaj1jNqc5td7tCYV6QbtCPxElI',
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
   authDomain: 'prueba-3d0cc.firebaseapp.com',
   projectId: 'prueba-3d0cc',
   storageBucket: 'prueba-3d0cc.firebasestorage.app',
