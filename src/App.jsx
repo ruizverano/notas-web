@@ -15,8 +15,10 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  updateDoc,
 } from 'firebase/firestore'
-import { auth, db, googleProvider } from './firebase'
+import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage'
+import { auth, db, googleProvider, storage } from './firebase'
 import './App.css'
 
 function App() {
@@ -30,6 +32,7 @@ function App() {
 
   const [notes, setNotes] = useState([])
   const [noteText, setNoteText] = useState('')
+  const [noteImage, setNoteImage] = useState(null)
   const [notesError, setNotesError] = useState('')
   const [notesBusy, setNotesBusy] = useState(false)
 
@@ -112,15 +115,39 @@ function App() {
     event.preventDefault()
     if (!user || !noteText.trim()) return
 
+    if (noteImage) {
+      if (!noteImage.type.startsWith('image/')) {
+        setNotesError('Solo se permiten imágenes.')
+        return
+      }
+      if (noteImage.size > 5 * 1024 * 1024) {
+        setNotesError('La imagen debe pesar menos de 5 MB.')
+        return
+      }
+    }
+
     setNotesBusy(true)
     setNotesError('')
 
     try {
-      await addDoc(collection(db, 'users', user.uid, 'notes'), {
+      // 1) Crear la nota en Firestore (metadatos).
+      const noteRef = await addDoc(collection(db, 'users', user.uid, 'notes'), {
         text: noteText.trim(),
         createdAt: serverTimestamp(),
       })
+
+      // 2) Si hay imagen: subirla a Storage y guardar la URL en la nota.
+      if (noteImage) {
+        const imagePath = `users/${user.uid}/notes/${noteRef.id}/${noteImage.name}`
+        const imageRef = ref(storage, imagePath)
+        await uploadBytes(imageRef, noteImage)
+        const imageUrl = await getDownloadURL(imageRef)
+        await updateDoc(noteRef, { imageUrl, imagePath })
+      }
+
       setNoteText('')
+      setNoteImage(null)
+      event.target.reset()
     } catch (err) {
       setNotesError(err.message)
     } finally {
@@ -128,11 +155,20 @@ function App() {
     }
   }
 
-  async function handleDeleteNote(noteId) {
+  async function handleDeleteNote(note) {
     if (!user) return
     try {
-      await deleteDoc(doc(db, 'users', user.uid, 'notes', noteId))
+      // Borrar archivo en Storage (si existía) y luego el documento.
+      if (note.imagePath) {
+        await deleteObject(ref(storage, note.imagePath))
+      }
+      await deleteDoc(doc(db, 'users', user.uid, 'notes', note.id))
     } catch (err) {
+      // Si el archivo ya no está, igual borramos la nota.
+      if (err.code === 'storage/object-not-found') {
+        await deleteDoc(doc(db, 'users', user.uid, 'notes', note.id))
+        return
+      }
       setNotesError(err.message)
     }
   }
@@ -152,8 +188,8 @@ function App() {
           <p className="eyebrow">Firebase · plan Spark</p>
           <h1>Notas en la nube</h1>
           <p className="lede">
-            Mini app de aprendizaje: Authentication guarda la sesión y Firestore
-            guarda tus notas sin montar un servidor propio.
+            Mini app de aprendizaje: Authentication, Firestore y Storage sin
+            montar un servidor propio.
           </p>
         </header>
 
@@ -254,12 +290,26 @@ function App() {
             rows={3}
             value={noteText}
             onChange={(e) => setNoteText(e.target.value)}
-            placeholder="Escribe algo y se guardará en Firestore…"
+            placeholder="Escribe algo… opcionalmente adjunta una imagen"
             required
           />
         </label>
+
+        <label>
+          Imagen (opcional, máx. 5 MB)
+          <input
+            type="file"
+            accept="image/*"
+            onChange={(e) => setNoteImage(e.target.files?.[0] ?? null)}
+          />
+        </label>
+
+        {noteImage ? (
+          <p className="muted">Archivo: {noteImage.name}</p>
+        ) : null}
+
         <button type="submit" className="primary" disabled={notesBusy}>
-          {notesBusy ? 'Guardando…' : 'Guardar en Firestore'}
+          {notesBusy ? 'Guardando…' : 'Guardar nota'}
         </button>
       </form>
 
@@ -271,11 +321,20 @@ function App() {
         ) : (
           notes.map((note) => (
             <article key={note.id} className="note">
-              <p>{note.text}</p>
+              <div className="note-body">
+                <p>{note.text}</p>
+                {note.imageUrl ? (
+                  <img
+                    className="note-image"
+                    src={note.imageUrl}
+                    alt="Adjunto de la nota"
+                  />
+                ) : null}
+              </div>
               <button
                 type="button"
                 className="ghost danger"
-                onClick={() => handleDeleteNote(note.id)}
+                onClick={() => handleDeleteNote(note)}
               >
                 Borrar
               </button>
