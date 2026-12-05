@@ -1,25 +1,12 @@
 import { useEffect, useState } from 'react'
-import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-} from 'firebase/auth'
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  updateDoc,
-} from 'firebase/firestore'
-import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage'
-import { auth, db, googleProvider, storage } from './firebase'
+import { supabase } from './supabase'
 import './App.css'
+
+function publicImageUrl(imagePath) {
+  if (!imagePath) return null
+  const { data } = supabase.storage.from('note-images').getPublicUrl(imagePath)
+  return data.publicUrl
+}
 
 function App() {
   const [user, setUser] = useState(null)
@@ -33,47 +20,74 @@ function App() {
   const [notes, setNotes] = useState([])
   const [noteText, setNoteText] = useState('')
   const [noteImage, setNoteImage] = useState(null)
+  const [fileKey, setFileKey] = useState(0)
   const [notesError, setNotesError] = useState('')
   const [notesBusy, setNotesBusy] = useState(false)
 
-  // Escucha si hay sesión iniciada (Auth como backend).
+  // Sesión Supabase (equivalente a onAuthStateChanged de Firebase).
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser)
+    supabase.auth.getSession().then(({ data }) => {
+      setUser(data.session?.user ?? null)
       setAuthReady(true)
     })
-    return unsub
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+      setAuthReady(true)
+    })
+
+    return () => subscription.unsubscribe()
   }, [])
 
-  // Cuando hay usuario, escucha sus notas en tiempo real (Firestore).
+  async function loadNotes(userId) {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('id, text, image_path, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+
+    if (error) {
+      setNotesError(
+        [error.message, error.code, error.details, error.hint]
+          .filter(Boolean)
+          .join(' · '),
+      )
+      return
+    }
+    setNotes(data ?? [])
+    setNotesError('')
+  }
+
+  // Carga inicial + realtime (si la tabla está en supabase_realtime).
   useEffect(() => {
     if (!user) {
       setNotes([])
       return undefined
     }
 
-    const notesQuery = query(
-      collection(db, 'users', user.uid, 'notes'),
-      orderBy('createdAt', 'desc'),
-    )
+    loadNotes(user.id)
 
-    const unsub = onSnapshot(
-      notesQuery,
-      (snap) => {
-        setNotes(
-          snap.docs.map((item) => ({
-            id: item.id,
-            ...item.data(),
-          })),
-        )
-        setNotesError('')
-      },
-      (err) => {
-        setNotesError(err.message)
-      },
-    )
+    const channel = supabase
+      .channel(`notes-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notes',
+          filter: `user_id=eq.${user.id}`,
+        },
+        () => {
+          loadNotes(user.id)
+        },
+      )
+      .subscribe()
 
-    return unsub
+    return () => {
+      supabase.removeChannel(channel)
+    }
   }, [user])
 
   async function handleAuthSubmit(event) {
@@ -83,30 +97,48 @@ function App() {
 
     try {
       if (mode === 'login') {
-        await signInWithEmailAndPassword(auth, email.trim(), password)
+        const { error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        })
+        if (error) throw error
       } else {
-        await createUserWithEmailAndPassword(auth, email.trim(), password)
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+        })
+        if (error) throw error
+        // Confirm email activo: no hay sesión hasta verificar el correo.
+        if (!data.session) {
+          setAuthError(
+            'Cuenta creada. Revisa tu email para confirmar, o desactiva “Confirm email” en Supabase → Authentication → Providers → Email.',
+          )
+          setPassword('')
+          return
+        }
       }
       setPassword('')
     } catch (err) {
-      setAuthError(err.message)
+      const detail = [err.message, err.code].filter(Boolean).join(' · ')
+      setAuthError(detail)
     } finally {
       setAuthBusy(false)
     }
   }
 
-  // OAuth: Google autentica; Firebase crea/recupera el usuario y la sesión.
   async function handleGoogleSignIn() {
     setAuthError('')
     setAuthBusy(true)
     try {
-      await signInWithPopup(auth, googleProvider)
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      })
+      if (error) throw error
     } catch (err) {
-      // El usuario cerró la ventana: no es un fallo de configuración.
-      if (err.code !== 'auth/popup-closed-by-user') {
-        setAuthError(err.message)
-      }
-    } finally {
+      setAuthError(err.message)
       setAuthBusy(false)
     }
   }
@@ -130,24 +162,37 @@ function App() {
     setNotesError('')
 
     try {
-      // 1) Crear la nota en Firestore (metadatos).
-      const noteRef = await addDoc(collection(db, 'users', user.uid, 'notes'), {
-        text: noteText.trim(),
-        createdAt: serverTimestamp(),
-      })
+      let imagePath = null
 
-      // 2) Si hay imagen: subirla a Storage y guardar la URL en la nota.
       if (noteImage) {
-        const imagePath = `users/${user.uid}/notes/${noteRef.id}/${noteImage.name}`
-        const imageRef = ref(storage, imagePath)
-        await uploadBytes(imageRef, noteImage)
-        const imageUrl = await getDownloadURL(imageRef)
-        await updateDoc(noteRef, { imageUrl, imagePath })
+        const safeName = noteImage.name.replace(/[^\w.\-]+/g, '_')
+        imagePath = `${user.id}/${crypto.randomUUID()}-${safeName}`
+        const { error: uploadError } = await supabase.storage
+          .from('note-images')
+          .upload(imagePath, noteImage, {
+            cacheControl: '3600',
+            upsert: false,
+            contentType: noteImage.type,
+          })
+        if (uploadError) throw uploadError
       }
 
+      const { data, error } = await supabase
+        .from('notes')
+        .insert({
+          user_id: user.id,
+          text: noteText.trim(),
+          image_path: imagePath,
+        })
+        .select('id, text, image_path, created_at')
+        .single()
+      if (error) throw error
+
+      // Actualiza la UI al instante (no depende solo de Realtime).
+      setNotes((prev) => [data, ...prev])
       setNoteText('')
       setNoteImage(null)
-      event.target.reset()
+      setFileKey((key) => key + 1)
     } catch (err) {
       setNotesError(err.message)
     } finally {
@@ -158,17 +203,13 @@ function App() {
   async function handleDeleteNote(note) {
     if (!user) return
     try {
-      // Borrar archivo en Storage (si existía) y luego el documento.
-      if (note.imagePath) {
-        await deleteObject(ref(storage, note.imagePath))
+      if (note.image_path) {
+        await supabase.storage.from('note-images').remove([note.image_path])
       }
-      await deleteDoc(doc(db, 'users', user.uid, 'notes', note.id))
+      const { error } = await supabase.from('notes').delete().eq('id', note.id)
+      if (error) throw error
+      setNotes((prev) => prev.filter((item) => item.id !== note.id))
     } catch (err) {
-      // Si el archivo ya no está, igual borramos la nota.
-      if (err.code === 'storage/object-not-found') {
-        await deleteDoc(doc(db, 'users', user.uid, 'notes', note.id))
-        return
-      }
       setNotesError(err.message)
     }
   }
@@ -176,7 +217,7 @@ function App() {
   if (!authReady) {
     return (
       <main className="shell">
-        <p className="muted">Conectando con Firebase…</p>
+        <p className="muted">Conectando con Supabase…</p>
       </main>
     )
   }
@@ -185,11 +226,11 @@ function App() {
     return (
       <main className="shell">
         <header className="hero-block">
-          <p className="eyebrow">Firebase · plan Spark</p>
+          <p className="eyebrow">Supabase · free tier</p>
           <h1>Notas en la nube</h1>
           <p className="lede">
-            Mini app de aprendizaje: Authentication, Firestore y Storage sin
-            montar un servidor propio.
+            Misma idea que Firebase, con Postgres + Auth + Storage. Las reglas
+            viven en SQL (RLS).
           </p>
         </header>
 
@@ -222,7 +263,7 @@ function App() {
             <input
               type="email"
               autoComplete="email"
-              value={email}
+              value={email ?? ''}
               onChange={(e) => setEmail(e.target.value)}
               required
             />
@@ -233,7 +274,7 @@ function App() {
             <input
               type="password"
               autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              value={password}
+              value={password ?? ''}
               onChange={(e) => setPassword(e.target.value)}
               minLength={6}
               required
@@ -274,11 +315,17 @@ function App() {
           <p className="eyebrow">Sesión activa</p>
           <h1>Mis notas</h1>
           <p className="muted">
-            {user.displayName ? `${user.displayName} · ` : ''}
+            {user.user_metadata?.full_name
+              ? `${user.user_metadata.full_name} · `
+              : ''}
             {user.email}
           </p>
         </div>
-        <button type="button" className="ghost" onClick={() => signOut(auth)}>
+        <button
+          type="button"
+          className="ghost"
+          onClick={() => supabase.auth.signOut()}
+        >
           Cerrar sesión
         </button>
       </header>
@@ -288,7 +335,7 @@ function App() {
           Nueva nota
           <textarea
             rows={3}
-            value={noteText}
+            value={noteText ?? ''}
             onChange={(e) => setNoteText(e.target.value)}
             placeholder="Escribe algo… opcionalmente adjunta una imagen"
             required
@@ -298,15 +345,14 @@ function App() {
         <label>
           Imagen (opcional, máx. 5 MB)
           <input
+            key={fileKey}
             type="file"
             accept="image/*"
             onChange={(e) => setNoteImage(e.target.files?.[0] ?? null)}
           />
         </label>
 
-        {noteImage ? (
-          <p className="muted">Archivo: {noteImage.name}</p>
-        ) : null}
+        {noteImage ? <p className="muted">Archivo: {noteImage.name}</p> : null}
 
         <button type="submit" className="primary" disabled={notesBusy}>
           {notesBusy ? 'Guardando…' : 'Guardar nota'}
@@ -323,10 +369,10 @@ function App() {
             <article key={note.id} className="note">
               <div className="note-body">
                 <p>{note.text}</p>
-                {note.imageUrl ? (
+                {note.image_path ? (
                   <img
                     className="note-image"
-                    src={note.imageUrl}
+                    src={publicImageUrl(note.image_path)}
                     alt="Adjunto de la nota"
                   />
                 ) : null}
